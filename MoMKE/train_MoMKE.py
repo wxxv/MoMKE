@@ -2,8 +2,10 @@ import time
 import datetime
 import random
 import argparse
+import copy
 import numpy as np
 import torch
+import torch.nn.functional as F
 import torch.optim as optim
 from sklearn.metrics import f1_score, accuracy_score, recall_score
 import sys
@@ -14,6 +16,30 @@ import warnings
 sys.path.append('./')
 warnings.filterwarnings("ignore")
 import config
+
+
+def router_supervision_loss(gate, mask, umask=None):
+    target = torch.cat([torch.ones_like(mask[:, :, 0:1]), mask], dim=-1).float()
+    target = target / (target.sum(dim=-1, keepdim=True).clamp(min=1.0))
+    loss = (gate - target).pow(2).mean(dim=-1)
+    if umask is not None:
+        loss = (loss * umask.float()).sum() / umask.float().sum().clamp(min=1.0)
+    else:
+        loss = loss.mean()
+    return loss
+
+
+def orthogonality_loss(o_shared, o_specific_list, umask=None):
+    losses = []
+    for o_spec in o_specific_list:
+        cos = F.cosine_similarity(o_shared, o_spec, dim=-1).pow(2)
+        losses.append(cos)
+    loss = torch.stack(losses, dim=0).mean(dim=0)
+    if umask is not None:
+        loss = (loss * umask.float()).sum() / umask.float().sum().clamp(min=1.0)
+    else:
+        loss = loss.mean()
+    return loss
 
 
 def train_or_eval_model(args, model, reg_loss, cls_loss, dataloader, optimizer=None, train=False, first_stage=True, mark='train'):
@@ -51,7 +77,7 @@ def train_or_eval_model(args, model, reg_loss, cls_loss, dataloader, optimizer=N
 
         ## using cmp-net masking manner [at least one view exists]
         ## host mask
-        matrix = generate_mask(seqlen, batch, args.test_condition, first_stage) # [seqlen*batch, view_num]
+        matrix = generate_mask(seqlen, batch, args.test_condition, False) # [seqlen*batch, view_num]
         audio_host_mask = np.reshape(matrix[0], (batch, seqlen, 1))
         text_host_mask = np.reshape(matrix[1], (batch, seqlen, 1))
         visual_host_mask = np.reshape(matrix[2], (batch, seqlen, 1))
@@ -59,7 +85,7 @@ def train_or_eval_model(args, model, reg_loss, cls_loss, dataloader, optimizer=N
         text_host_mask = torch.LongTensor(text_host_mask.transpose(1, 0, 2))
         visual_host_mask = torch.LongTensor(visual_host_mask.transpose(1, 0, 2))
         # guest mask
-        matrix = generate_mask(seqlen, batch, args.test_condition, first_stage) # [seqlen*batch, view_num]
+        matrix = generate_mask(seqlen, batch, args.test_condition, False) # [seqlen*batch, view_num]
         audio_guest_mask = np.reshape(matrix[0], (batch, seqlen, 1))
         text_guest_mask = np.reshape(matrix[1], (batch, seqlen, 1))
         visual_guest_mask = np.reshape(matrix[2], (batch, seqlen, 1))
@@ -102,7 +128,7 @@ def train_or_eval_model(args, model, reg_loss, cls_loss, dataloader, optimizer=N
         # log_prob: [seqlen, batch, num_classes]
         '''
         ## forward
-        hidden, out, out_a, out_t, out_v, weight_save = model(masked_input_features[0], input_features_mask[0], umask, first_stage)
+        hidden, out, out_a, out_t, out_v, weight_save = model(masked_input_features[0], input_features_mask[0], umask, False)
 
         ## save analysis result
         weight.append(weight_save)
@@ -114,22 +140,27 @@ def train_or_eval_model(args, model, reg_loss, cls_loss, dataloader, optimizer=N
 
         ## calculate loss
         lp_ = out.view(-1, out.size(2)) # [batch*seq_len, n_classes]
-        lp_a, lp_t, lp_v = out_a.view(-1, out_a.size(2)), out_t.view(-1, out_t.size(2)), out_v.view(-1, out_v.size(2))
+        lp_a, lp_t, lp_v = lp_, lp_, lp_
         labels_ = label.view(-1) # [batch*seq_len]
         if dataset in ['IEMOCAPFour', 'IEMOCAPSix']:
-            if first_stage:
-                loss_a = cls_loss(lp_a, labels_, umask)
-                loss_t = cls_loss(lp_t, labels_, umask)
-                loss_v = cls_loss(lp_v, labels_, umask)
-            else:
-                loss = cls_loss(lp_, labels_, umask)
+            loss = cls_loss(lp_, labels_, umask)
         if dataset in ['CMUMOSI', 'CMUMOSEI']:
-            if first_stage:
-                loss_a = reg_loss(lp_a, labels_, umask)
-                loss_t = reg_loss(lp_t, labels_, umask)
-                loss_v = reg_loss(lp_v, labels_, umask)
-            else:
-                loss = reg_loss(lp_, labels_, umask)
+            loss = reg_loss(lp_, labels_, umask)
+
+        aux = None
+        try:
+            aux = weight_save[-1]
+        except Exception:
+            aux = None
+
+        if aux is not None and isinstance(aux, dict):
+            l_router = router_supervision_loss(aux['gate'], aux['mask'], umask)
+            l_orth = orthogonality_loss(aux['o_shared'], aux['o_specific'], umask)
+        else:
+            l_router = torch.zeros((), device=label.device)
+            l_orth = torch.zeros((), device=label.device)
+
+        loss_total = loss + args.lambda_router * l_router + args.lambda_orth * l_orth
 
         ## save batch results
         preds_a.append(lp_a.data.cpu().numpy())
@@ -141,14 +172,15 @@ def train_or_eval_model(args, model, reg_loss, cls_loss, dataloader, optimizer=N
         # print(f'---------------{mark} loss: {loss}-------------------')
         preds_test_condition.append(out.view(-1, out.size(2)).data.cpu().numpy())
 
-        if train and first_stage:
-            loss_a.backward()
-            loss_t.backward()
-            loss_v.backward()
+        if train:
+            loss_total.backward()
             optimizer.step()
-        if train and not first_stage:
-            loss.backward()
-            optimizer.step()
+
+        valid_cnt = float(umask.float().sum().detach().cpu().item())
+        losses.append(loss_total.detach().cpu().item() * valid_cnt)
+        losses1.append(loss.detach().cpu().item() * valid_cnt)
+        losses2.append(l_router.detach().cpu().item() * valid_cnt)
+        losses3.append(l_orth.detach().cpu().item() * valid_cnt)
 
     assert preds!=[], f'Error: no dataset in dataloader'
     preds  = np.concatenate(preds)
@@ -215,12 +247,17 @@ if __name__ == '__main__':
     parser.add_argument('--l2', type=float, default=0.00001, metavar='L2', help='L2 regularization weight')
     parser.add_argument('--batch-size', type=int, default=32, metavar='BS', help='batch size')
     parser.add_argument('--epochs', type=int, default=100, metavar='E', help='number of epochs')
+    parser.add_argument('--epoch', type=int, default=None, help='alias for --epochs (kept for compatibility with provided scripts)')
     parser.add_argument('--num-folder', type=int, default=5, help='folders for cross-validation [defined by args.dataset]')
     parser.add_argument('--seed', type=int, default=100, help='make split manner is same with same seed')
-    parser.add_argument('--test_condition', type=str, default='atv', choices=['a', 't', 'v', 'at', 'av', 'tv', 'atv'], help='test conditions')
-    parser.add_argument('--stage_epoch', type=float, default=100, help='number of epochs of the first stage')
+    parser.add_argument('--test_condition', type=str, default='random', choices=['random', 'a', 't', 'v', 'at', 'av', 'tv', 'atv'], help='masking condition; use random for single-model training')
+    parser.add_argument('--stage_epoch', type=float, default=0, help='(unused) kept for compatibility with old scripts')
+    parser.add_argument('--lambda_router', type=float, default=0.1, help='weight of router supervision loss')
+    parser.add_argument('--lambda_orth', type=float, default=0.1, help='weight of orthogonality loss')
 
     args = parser.parse_args()
+    if args.epoch is not None:
+        args.epochs = args.epoch
     device = torch.device(f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu')
     args.device = device
     save_folder_name = f'{args.dataset}'
@@ -305,17 +342,15 @@ if __name__ == '__main__':
         print (f'Step2: training (multiple epoches)')
         train_acc_as, train_acc_ts, train_acc_vs = [], [], []
         test_fscores, test_accs, test_maes, test_corrs = [], [], [], []
-        models = []
+        model_states = []
         start_first_stage_time = time.time()
 
-        print("------- Starting the first stage! -------")
         for epoch in range(args.epochs):
-            first_stage = True if epoch < args.stage_epoch else False
             ## training and testing (!!! if IEMOCAP, the ua is equal to corr !!!)
             train_mae, train_corr, train_acc, train_fscore, train_acc_atv, train_names, train_loss, weight_train = train_or_eval_model(args, model, reg_loss, cls_loss, train_loader, \
-                                                                            optimizer=optimizer, train=True, first_stage=first_stage, mark='train')
+                                                                            optimizer=optimizer, train=True, first_stage=False, mark='train')
             test_mae, test_corr, test_acc, test_fscore, test_acc_atv, test_names, test_loss, weight_test = train_or_eval_model(args, model, reg_loss, cls_loss, test_loader, \
-                                                                            optimizer=None, train=False, first_stage=first_stage, mark='test')
+                                                                            optimizer=None, train=False, first_stage=False, mark='test')
 
 
             ## save
@@ -323,48 +358,15 @@ if __name__ == '__main__':
             test_fscores.append(test_fscore)
             test_maes.append(test_mae)
             test_corrs.append(test_corr)
-            models.append(model)
+            model_states.append(copy.deepcopy(model.state_dict()))
             train_acc_as.append(train_acc_atv[0])
             train_acc_ts.append(train_acc_atv[1])
             train_acc_vs.append(train_acc_atv[2])
 
-            if first_stage:
-                print(f'epoch:{epoch}; a_acc_train:{train_acc_atv[0]:.3f}; t_acc_train:{train_acc_atv[1]:.3f}; v_acc_train:{train_acc_atv[2]:.3f}')
-                print(f'epoch:{epoch}; a_acc_test:{train_acc_atv[0]:.3f}; t_acc_test:{train_acc_atv[1]:.3f}; v_acc_test:{train_acc_atv[2]:.3f}')
-            else:
-                print(f'epoch:{epoch}; train_mae_{args.test_condition}:{train_mae:.3f}; train_corr_{args.test_condition}:{train_corr:.3f}; train_fscore_{args.test_condition}:{train_fscore:2.2%}; train_acc_{args.test_condition}:{train_acc:2.2%}; train_loss_{args.test_condition}:{train_loss}')
-                print(f'epoch:{epoch}; test_mae_{args.test_condition}:{test_mae:.3f}; test_corr_{args.test_condition}:{test_corr:.3f}; test_fscore_{args.test_condition}:{test_fscore:2.2%}; test_acc_{args.test_condition}:{test_acc:2.2%}; test_loss_{args.test_condition}:{test_loss}')
+            print(f'epoch:{epoch}; train_mae_{args.test_condition}:{train_mae:.3f}; train_corr_{args.test_condition}:{train_corr:.3f}; train_fscore_{args.test_condition}:{train_fscore:2.2%}; train_acc_{args.test_condition}:{train_acc:2.2%}; train_loss_{args.test_condition}:{train_loss}')
+            print(f'epoch:{epoch}; test_mae_{args.test_condition}:{test_mae:.3f}; test_corr_{args.test_condition}:{test_corr:.3f}; test_fscore_{args.test_condition}:{test_fscore:2.2%}; test_acc_{args.test_condition}:{test_acc:2.2%}; test_loss_{args.test_condition}:{test_loss}')
             print('-'*10)
-            ## update the parameter for the 2nd stage
-            if epoch == args.stage_epoch-1:
-                model = models[-1]
-
-                model_idx_a = int(torch.argmax(torch.Tensor(train_acc_as)))
-                print(f'best_epoch_a: {model_idx_a}')
-                model_a = models[model_idx_a]
-                transformer_a_para_dict = {k: v for k, v in model_a.state_dict().items() if 'Transformer' in k}
-                model.state_dict().update(transformer_a_para_dict)
-
-                model_idx_t = int(torch.argmax(torch.Tensor(train_acc_ts)))
-                print(f'best_epoch_t: {model_idx_t}')
-                model_t = models[model_idx_t]
-                transformer_t_para_dict = {k: v for k, v in model_t.state_dict().items() if 'Transformer' in k}
-                model.state_dict().update(transformer_t_para_dict)
-
-                model_idx_v = int(torch.argmax(torch.Tensor(train_acc_vs)))
-                print(f'best_epoch_v: {model_idx_v}')
-                model_v = models[model_idx_v]
-                transformer_v_para_dict = {k: v for k, v in model_v.state_dict().items() if 'Transformer' in k}
-                model.state_dict().update(transformer_v_para_dict)
-
-                end_first_stage_time = time.time()
-                print("------- Starting the second stage! -------")
-
         end_second_stage_time = time.time()
-        print("-"*80)
-        print(f"Time of first stage: {end_first_stage_time - start_first_stage_time}s")
-        print(f"Time of second stage: {end_second_stage_time - end_first_stage_time}s")
-        print("-" * 80)
 
         print(f'Step3: saving and testing on the {ii+1} folder')
         if args.dataset in ['CMUMOSI', 'CMUMOSEI']:
@@ -377,7 +379,8 @@ if __name__ == '__main__':
         bestcorr = test_corrs[best_index_test]
         bestf1 = test_fscores[best_index_test]
         bestacc = test_accs[best_index_test]
-        bestmodel = models[best_index_test]
+        model.load_state_dict(model_states[best_index_test])
+        bestmodel = model
 
         folder_mae.append(bestmae)
         folder_corr.append(bestcorr)

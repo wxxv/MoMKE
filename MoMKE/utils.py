@@ -125,12 +125,6 @@ def build_model(args, adim, tdim, vdim):
 #     text_mask = np.array([1, 1, 0, 1, 0, 1, 0])
 #     visual_mask = np.array([1, 0, 1, 1, 0, 0, 1])
 #
-#     audio_mask = audio_mask.repeat(seqlen * batch / 7)
-#     text_mask = text_mask.repeat(seqlen * batch / 7)
-#     visual_mask = visual_mask.repeat(seqlen * batch / 7)
-#
-#     matrix = [audio_mask, text_mask, visual_mask]
-#     return matrix
 def generate_mask(seqlen, batch, test_condition, first_stage):
     """Randomly generate incomplete data information, simulate partial view data with complete view data
     """
@@ -139,12 +133,31 @@ def generate_mask(seqlen, batch, test_condition, first_stage):
         text_mask = np.array([1])
         visual_mask = np.array([1])
     else:
-        audio_mask = np.array([1 if 'a' in test_condition else 0])
-        text_mask = np.array([1 if 't' in test_condition else 0])
-        visual_mask = np.array([1 if 'v' in test_condition else 0])
-    audio_mask = audio_mask.repeat(seqlen * batch)
-    text_mask = text_mask.repeat(seqlen * batch)
-    visual_mask = visual_mask.repeat(seqlen * batch)
+        if test_condition == 'random':
+            patterns = np.array(
+                [
+                    [1, 0, 0],
+                    [0, 1, 0],
+                    [0, 0, 1],
+                    [1, 1, 0],
+                    [1, 0, 1],
+                    [0, 1, 1],
+                    [1, 1, 1],
+                ],
+                dtype=np.int64,
+            )
+            idx = np.random.randint(0, patterns.shape[0], size=(seqlen * batch,))
+            sampled = patterns[idx]
+            audio_mask = sampled[:, 0]
+            text_mask = sampled[:, 1]
+            visual_mask = sampled[:, 2]
+        else:
+            audio_mask = np.array([1 if 'a' in test_condition else 0])
+            text_mask = np.array([1 if 't' in test_condition else 0])
+            visual_mask = np.array([1 if 'v' in test_condition else 0])
+            audio_mask = audio_mask.repeat(seqlen * batch)
+            text_mask = text_mask.repeat(seqlen * batch)
+            visual_mask = visual_mask.repeat(seqlen * batch)
 
     matrix = [audio_mask, text_mask, visual_mask]
     return matrix

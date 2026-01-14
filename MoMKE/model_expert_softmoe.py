@@ -33,30 +33,45 @@ class MoMKE(nn.Module):
                     attn_drop=attn_drop_rate,
                     depth=depth,
                 )
+        self.mask_encoder = Mlp(
+            in_features=3,
+            hidden_features=max(4, int(D_e * mlp_ratio)),
+            out_features=D_e,
+            drop=drop_rate,
+        )
+        self.router = Mlp(
+            in_features=2 * D_e,
+            hidden_features=max(4, int(2 * D_e * mlp_ratio)),
+            out_features=4,
+            drop=drop_rate,
+        )
+        self.shared_expert = Mlp(
+            in_features=4 * D_e,
+            hidden_features=max(4, int(4 * D_e * mlp_ratio)),
+            out_features=D_e,
+            drop=drop_rate,
+        )
+        self.specific_expert_a = Mlp(
+            in_features=D_e,
+            hidden_features=max(4, int(D_e * mlp_ratio)),
+            out_features=D_e,
+            drop=drop_rate,
+        )
+        self.specific_expert_t = Mlp(
+            in_features=D_e,
+            hidden_features=max(4, int(D_e * mlp_ratio)),
+            out_features=D_e,
+            drop=drop_rate,
+        )
+        self.specific_expert_v = Mlp(
+            in_features=D_e,
+            hidden_features=max(4, int(D_e * mlp_ratio)),
+            out_features=D_e,
+            drop=drop_rate,
+        )
+        self.fusion_proj = nn.Linear(2 * D_e, D)
         self.proj1 = nn.Linear(D, D)
-        self.nlp_head_a = nn.Linear(D_e, n_classes)
-        self.nlp_head_t = nn.Linear(D_e, n_classes)
-        self.nlp_head_v = nn.Linear(D_e, n_classes)
         self.nlp_head = nn.Linear(D, n_classes)
-
-        self.router_a = Mlp(
-            in_features=D_e,
-            hidden_features=int(D_e * mlp_ratio),
-            out_features=3,
-            drop=drop_rate,
-        )
-        self.router_t = Mlp(
-            in_features=D_e,
-            hidden_features=int(D_e * mlp_ratio),
-            out_features=3,
-            drop=drop_rate,
-        )
-        self.router_v = Mlp(
-            in_features=D_e,
-            hidden_features=int(D_e * mlp_ratio),
-            out_features=3,
-            drop=drop_rate,
-        )
 
     def forward(self, inputfeats, input_features_mask=None, umask=None, first_stage=False):
         """
@@ -66,68 +81,66 @@ class MoMKE(nn.Module):
         seq_lengths -> each conversation lens
         input_features_mask -> ?*[seqlen, batch, 3]
         """
-        # print(inputfeats[:,:,:])
-        # print(input_features_mask[:,:,1])
         weight_save = []
-        # sequence modeling
-        audio, text, video = inputfeats[:, :, :self.adim], inputfeats[:, :, self.adim:self.adim + self.tdim], \
-        inputfeats[:, :, self.adim + self.tdim:]
-        seq_len, B, C = audio.shape
+        audio, text, video = inputfeats[:, :, :self.adim], inputfeats[:, :, self.adim:self.adim + self.tdim], inputfeats[:, :, self.adim + self.tdim:]
+        seq_len, B, _ = audio.shape
 
-        # --> [batch, seqlen, dim]
         audio, text, video = audio.permute(1, 0, 2), text.permute(1, 0, 2), video.permute(1, 0, 2)
         proj_a = self.dropout_a(self.a_in_proj(audio))
         proj_t = self.dropout_t(self.t_in_proj(text))
         proj_v = self.dropout_v(self.v_in_proj(video))
 
-        # --> [batch, seqlen, 3]
-        input_mask = torch.clone(input_features_mask.permute(1, 0, 2))
+        input_mask = torch.clone(input_features_mask.permute(1, 0, 2)).float()
         input_mask[umask == 0] = 0
-        # --> [batch, 3, seqlen] -> [batch, 3*seqlen]
         attn_mask = input_mask.transpose(1, 2).reshape(B, -1)
+        mask_emb = self.mask_encoder(input_mask)
 
-        # weight
-        weight_a, weight_t, weight_v = self.router_a(proj_a), self.router_t(proj_t), self.router_v(proj_v)
-        weight_a = torch.softmax(weight_a, dim=-1)
-        weight_t = torch.softmax(weight_t, dim=-1)
-        weight_v = torch.softmax(weight_v, dim=-1)
-        weight_save.append(np.array([weight_a.cpu().detach().numpy(), weight_t.cpu().detach().numpy(), weight_v.cpu().detach().numpy()]))
-        weight_a = weight_a.unsqueeze(-1).repeat(1, 1, 1, self.D_e)
-        weight_t = weight_t.unsqueeze(-1).repeat(1, 1, 1, self.D_e)
-        weight_v = weight_v.unsqueeze(-1).repeat(1, 1, 1, self.D_e)
+        x_a = self.block(proj_a, True, attn_mask, 'a')
+        x_t = self.block(proj_t, True, attn_mask, 't')
+        x_v = self.block(proj_v, True, attn_mask, 'v')
 
-        # --> [batch, 3*seqlen, dim]
-        x_a = self.block(proj_a, first_stage, attn_mask, 'a')
-        x_t = self.block(proj_t, first_stage, attn_mask, 't')
-        x_v = self.block(proj_v, first_stage, attn_mask, 'v')
-        if first_stage:
-            out_a = self.nlp_head_a(x_a)
-            out_t = self.nlp_head_t(x_t)
-            out_v = self.nlp_head_v(x_v)
-            x = torch.cat([x_a, x_t, x_v], dim=1)
-        else:
-            # meaningless
-            out_a, out_t, out_v = torch.rand((B, seq_len, self.n_classes)), torch.rand((B, seq_len, self.n_classes)), torch.rand((B, seq_len, self.n_classes))
+        o_specific_a = self.specific_expert_a(x_a)
+        o_specific_t = self.specific_expert_t(x_t)
+        o_specific_v = self.specific_expert_v(x_v)
 
-            x_unweighted_a = x_a.reshape(B, seq_len, 3, self.D_e)
-            x_unweighted_t = x_t.reshape(B, seq_len, 3, self.D_e)
-            x_unweighted_v = x_v.reshape(B, seq_len, 3, self.D_e)
-            x_out_a = torch.sum(weight_a * x_unweighted_a, dim=2)
-            x_out_t = torch.sum(weight_t * x_unweighted_t, dim=2)
-            x_out_v = torch.sum(weight_v * x_unweighted_v, dim=2)
-            x = torch.cat([x_out_a, x_out_t, x_out_v], dim=1)
+        mask_a = input_mask[:, :, 0:1]
+        mask_t = input_mask[:, :, 1:2]
+        mask_v = input_mask[:, :, 2:3]
+        x_a_m = x_a * mask_a
+        x_t_m = x_t * mask_t
+        x_v_m = x_v * mask_v
 
-        x[attn_mask == 0] = 0
+        shared_in = torch.cat([x_a_m, x_t_m, x_v_m, mask_emb], dim=-1)
+        o_shared = self.shared_expert(shared_in)
 
-        x_a, x_t, x_v = x[:, :seq_len, :], x[:, seq_len:2*seq_len, :], x[:, 2*seq_len:, :]
-        x_joint = torch.cat([x_a, x_t, x_v], dim=-1)
+        avail_cnt = (mask_a + mask_t + mask_v).clamp(min=1.0)
+        pooled = (x_a_m + x_t_m + x_v_m) / avail_cnt
+        router_in = torch.cat([pooled, mask_emb], dim=-1)
+        gate_logits = self.router(router_in)
+
+        expert_avail = torch.cat([torch.ones((B, seq_len, 1), device=gate_logits.device, dtype=gate_logits.dtype), input_mask], dim=-1)
+        gate_logits = gate_logits.masked_fill(expert_avail == 0, torch.finfo(gate_logits.dtype).min)
+        gate = torch.softmax(gate_logits, dim=-1)
+        weight_save.append(gate.detach().cpu().numpy())
+
+        o_specific_sum = gate[:, :, 1:2] * o_specific_a + gate[:, :, 2:3] * o_specific_t + gate[:, :, 3:4] * o_specific_v
+        fusion_in = torch.cat([o_shared, o_specific_sum], dim=-1)
+
+        x_joint = self.fusion_proj(fusion_in)
         res = x_joint
         u = F.relu(self.proj1(x_joint))
         u = F.dropout(u, p=self.out_dropout, training=self.training)
         hidden = u + res
         out = self.nlp_head(hidden)
 
-        return hidden, out, out_a, out_t, out_v, np.array(weight_save)
+        aux = {
+            'gate': gate,
+            'mask': input_mask,
+            'o_shared': o_shared,
+            'o_specific': [o_specific_a, o_specific_t, o_specific_v],
+        }
+        weight_save.append(aux)
+        return hidden, out, None, None, None, np.array(weight_save, dtype=object)
 
 
 if __name__ == '__main__':
